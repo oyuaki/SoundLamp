@@ -9,6 +9,7 @@ final class FakeAudioSystem: AudioSystem {
     private var systemHandlers: [Int: () -> Void] = [:]
     private var deviceHandlers: [Int: (DeviceID, () -> Void)] = [:]
     private(set) var deviceRegistrationCount: [DeviceID: Int] = [:]
+    private(set) var snapshotCount = 0
 
     func activeDeviceListeners(for device: DeviceID) -> Int {
         deviceHandlers.values.filter { $0.0 == device }.count
@@ -56,7 +57,10 @@ final class FakeAudioSystem: AudioSystem {
 
     func defaultOutputDevice() -> DeviceID? { defaultDevice }
 
-    func snapshot(of device: DeviceID) -> DeviceSnapshot? { devices[device] }
+    func snapshot(of device: DeviceID) -> DeviceSnapshot? {
+        snapshotCount += 1
+        return devices[device]
+    }
 
     func observeOutputDevices(_ handler: @escaping () -> Void) -> ObservationToken {
         let id = makeID()

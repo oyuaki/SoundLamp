@@ -2,9 +2,9 @@ import AudioToolbox
 import CoreAudio
 import Foundation
 
-/// `AudioSystem` backed by the Core Audio HAL. Listener callbacks run on the main queue.
+/// `AudioSystem` backed by the Core Audio HAL. Handlers run on the main queue.
 public final class CoreAudioSystem: AudioSystem {
-    private let queue = DispatchQueue.main
+    private let dispatcher = ListenerDispatcher.main
     private let channels: [AudioObjectPropertyElement] = [1, 2]
 
     public init() {}
@@ -153,14 +153,19 @@ public final class CoreAudioSystem: AudioSystem {
     // MARK: Observing
 
     public func observeOutputDevices(_ handler: @escaping () -> Void) -> ObservationToken {
-        addListeners(
+        let id = dispatcher.register(handler)
+        let listeners = addListeners(
             to: AudioObjectID(kAudioObjectSystemObject),
             addresses: [
                 Self.address(kAudioHardwarePropertyDefaultOutputDevice, scope: kAudioObjectPropertyScopeGlobal),
                 Self.address(kAudioHardwarePropertyDevices, scope: kAudioObjectPropertyScopeGlobal),
             ],
-            handler: handler
+            id: id
         )
+        return ObservationToken { [dispatcher] in
+            listeners.remove()
+            dispatcher.unregister(id)
+        }
     }
 
     public func observeDevice(_ device: DeviceID, _ handler: @escaping () -> Void) -> ObservationToken {
@@ -178,35 +183,48 @@ public final class CoreAudioSystem: AudioSystem {
             addresses.append(Self.address(kAudioDevicePropertyVolumeScalar, element: channel))
             addresses.append(Self.address(kAudioDevicePropertyMute, element: channel))
         }
-        let deviceToken = addListeners(to: device, addresses: addresses, handler: handler)
-        let streamTokens = outputStreams(of: device).map { stream in
+        // One ID for the device and its streams, so a burst of changes runs the handler once.
+        let id = dispatcher.register(handler)
+        let deviceListeners = addListeners(to: device, addresses: addresses, id: id)
+        let streamListeners = outputStreams(of: device).map { stream in
             addListeners(
                 to: stream,
                 addresses: [Self.address(kAudioStreamPropertyTerminalType, scope: kAudioObjectPropertyScopeGlobal)],
-                handler: handler
+                id: id
             )
         }
-        return ObservationToken {
-            deviceToken.cancel()
-            streamTokens.forEach { $0.cancel() }
+        return ObservationToken { [dispatcher] in
+            deviceListeners.remove()
+            streamListeners.forEach { $0.remove() }
+            dispatcher.unregister(id)
         }
     }
 
+    /// Uses the function-pointer listener API rather than `AudioObjectAddPropertyListenerBlock`:
+    /// on macOS 26 every block add/remove pair leaves state behind inside Core Audio, so
+    /// memory grows and each later notification gets slower the longer the app runs.
     private func addListeners(
         to object: AudioObjectID,
         addresses: [AudioObjectPropertyAddress],
-        handler: @escaping () -> Void
-    ) -> ObservationToken {
-        let queue = self.queue
-        let block: AudioObjectPropertyListenerBlock = { _, _ in handler() }
+        id: Int
+    ) -> RegisteredListeners {
+        let context = UnsafeMutableRawPointer(bitPattern: id)
         // Registration fails for properties the object lacks; only keep the ones that succeeded.
         let registered = addresses.filter { address in
             var address = address
-            return AudioObjectAddPropertyListenerBlock(object, &address, queue, block) == noErr
+            return AudioObjectAddPropertyListener(object, &address, coreAudioListener, context) == noErr
         }
-        return ObservationToken {
-            for var address in registered {
-                AudioObjectRemovePropertyListenerBlock(object, &address, queue, block)
+        return RegisteredListeners(object: object, addresses: registered, context: context)
+    }
+
+    private struct RegisteredListeners {
+        let object: AudioObjectID
+        let addresses: [AudioObjectPropertyAddress]
+        let context: UnsafeMutableRawPointer?
+
+        func remove() {
+            for var address in addresses {
+                AudioObjectRemovePropertyListener(object, &address, coreAudioListener, context)
             }
         }
     }
@@ -262,4 +280,16 @@ public final class CoreAudioSystem: AudioSystem {
         }
         return status == noErr ? values : []
     }
+}
+
+/// Called by Core Audio on its own thread. The client data is a `ListenerDispatcher` ID,
+/// not a pointer, so a callback that arrives after removal can't touch freed memory.
+private func coreAudioListener(
+    _ object: AudioObjectID,
+    _ count: UInt32,
+    _ addresses: UnsafePointer<AudioObjectPropertyAddress>,
+    _ context: UnsafeMutableRawPointer?
+) -> OSStatus {
+    ListenerDispatcher.main.notify(Int(bitPattern: context))
+    return noErr
 }
