@@ -57,6 +57,44 @@ struct OutputMonitorTests {
         #expect(recorder.statuses.count == count)
     }
 
+    @Test func deviceChangeReadsDeviceOnce() {
+        let system = FakeAudioSystem()
+        system.devices[speakers] = .speakers(volume: 0)
+        system.defaultDevice = speakers
+        let (monitor, _) = makeMonitor(system)
+        let before = system.snapshotCount
+
+        system.update(speakers) { $0.volume = 0.5 }
+
+        // Each read is many round trips to coreaudiod, so a change must not trigger extra ones.
+        #expect(system.snapshotCount == before + 1)
+        #expect(monitor.status.state == .audible(volume: 0.5))
+    }
+
+    @Test func startReadsDeviceOnce() {
+        let system = FakeAudioSystem()
+        system.devices[speakers] = .speakers(volume: 0)
+        system.defaultDevice = speakers
+        let (monitor, _) = makeMonitor(system)
+
+        #expect(system.snapshotCount == 1)
+        withExtendedLifetime(monitor) {}
+    }
+
+    @Test func deviceListChangeWithSameDefaultKeepsTracking() {
+        let system = FakeAudioSystem()
+        system.devices[speakers] = .speakers(volume: 0)
+        system.defaultDevice = speakers
+        let (monitor, _) = makeMonitor(system)
+
+        system.connect(hdmi, .fixedVolume(), makeDefault: false)
+        #expect(monitor.status.deviceID == speakers)
+        #expect(system.activeDeviceListeners(for: speakers) == 1)
+
+        system.update(speakers) { $0.volume = 0.2 }
+        #expect(monitor.status.state == .audible(volume: 0.2))
+    }
+
     @Test func stopRemovesAllListeners() {
         let system = FakeAudioSystem()
         system.devices[speakers] = .speakers()

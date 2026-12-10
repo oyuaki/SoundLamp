@@ -63,25 +63,32 @@ public final class OutputMonitor {
         } else if snapshot.canSetMute {
             system.setMute(true, on: device)
         }
-        refresh()
+        publish(system.snapshot(of: device))
     }
 
     private func reattach(force: Bool) {
         let device = system.defaultOutputDevice()
         if force || device != observedDevice {
             attach(to: device)
+        } else if let device {
+            deviceDidChange(device)
         }
-        refresh()
     }
 
+    /// Registers listeners first and reads afterwards, so a change in between still notifies us.
     private func attach(to device: DeviceID?) {
         detachDevice()
         observedDevice = device
-        guard let device else { return }
-        observedShape = ObservationShape(system.snapshot(of: device))
+        guard let device else {
+            publish(nil)
+            return
+        }
         deviceToken = system.observeDevice(device) { [weak self] in
             self?.deviceDidChange(device)
         }
+        let snapshot = system.snapshot(of: device)
+        observedShape = ObservationShape(snapshot)
+        publish(snapshot)
     }
 
     private func detachDevice() {
@@ -94,16 +101,17 @@ public final class OutputMonitor {
     private func deviceDidChange(_ device: DeviceID) {
         // Ignore late callbacks from a device we've already moved away from.
         guard device == observedDevice else { return }
+        let snapshot = system.snapshot(of: device)
         // Controls can appear after a device connects (e.g. Bluetooth);
         // re-register so listeners on the new controls take effect.
-        if ObservationShape(system.snapshot(of: device)) != observedShape {
+        if ObservationShape(snapshot) != observedShape {
             attach(to: device)
+        } else {
+            publish(snapshot)
         }
-        refresh()
     }
 
-    private func refresh() {
-        let snapshot = observedDevice.flatMap { system.snapshot(of: $0) }
+    private func publish(_ snapshot: DeviceSnapshot?) {
         let newStatus = snapshot == nil
             ? OutputStatus.noDevice
             : OutputStatus(deviceID: observedDevice, snapshot: snapshot)
